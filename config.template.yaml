@@ -1,0 +1,7 @@
+# Configuration for Whisper Server
+
+# Important: To use speaker diarization, you must accept the terms at:
+# 1. https://hf.co/pyannote/speaker-diarization-3.1
+# 2. https://hf.co/pyannote/segmentation-3.0
+# Then provide your Hugging Face auth token below:
+HF_TOKEN: "your_huggingface_token_here"

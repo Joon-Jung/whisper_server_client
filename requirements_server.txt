@@ -1,0 +1,18 @@
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch>=2.1.0
+torchvision>=0.16.0
+torchaudio>=2.1.0
+nvidia-cuda-nvrtc-cu12
+nvidia-cuda-nvrtc-cu13
+nvidia-cuda-runtime-cu12
+nvidia-cuda-runtime-cu13
+fastapi
+uvicorn
+python-multipart
+faster-whisper
+pyannote.audio==3.1.1
+pyannote.core<6.0
+pyannote.metrics<4.0
+numpy<2.0.0
+huggingface_hub<0.24.0
+pyyaml
