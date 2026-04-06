@@ -161,7 +161,7 @@ def combine_transcripts(results_list):
     all_segments = collect_segments(results_list)
     
     formatted_lines = [
-        f"[{s['start']:.2f}s -> {s['end']:.2f}s] {{{s['filename']}}} {s['text']}" 
+        f"[{s['start']:.2f}s -> {s['end']:.2f}s] [{s['filename']}] {s['text']}" 
         for s in all_segments
     ]
     
