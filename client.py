@@ -75,6 +75,12 @@ def build_srt(segments, include_filename=False):
 
     return "\n\n".join(srt_blocks)
 
+def build_srt_from_transcript_text(transcript_text, filename=None, include_filename=False):
+    return build_srt(
+        parse_transcript_segments(transcript_text, filename=filename),
+        include_filename=include_filename,
+    )
+
 def collect_segments(results_list):
     all_segments = []
 
@@ -167,11 +173,42 @@ def combine_transcripts(results_list):
     
     return "\n".join(formatted_lines)
 
+def save_text_file(path, content):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+def save_single_file_outputs(input_path, transcript_text):
+    output_dir = os.path.dirname(input_path)
+    output_filename = os.path.join(output_dir, f"transcript_{os.path.basename(input_path)}.txt")
+    output_srt_filename = os.path.join(output_dir, f"transcript_{os.path.basename(input_path)}.srt")
+    srt_text = build_srt_from_transcript_text(transcript_text)
+
+    save_text_file(output_filename, transcript_text)
+    save_text_file(output_srt_filename, srt_text)
+
+    print(f"\nSuccess! Transcript saved to: {output_filename}", flush=True)
+    print(f"Success! SRT saved to: {output_srt_filename}", flush=True)
+
+def save_separate_srt_output(input_path, transcript_text):
+    output_dir = os.path.dirname(input_path)
+    input_basename = os.path.splitext(os.path.basename(input_path))[0]
+    output_srt_filename = os.path.join(output_dir, f"{input_basename}.srt")
+    srt_text = build_srt_from_transcript_text(transcript_text)
+
+    save_text_file(output_srt_filename, srt_text)
+    print(f"Done! SRT saved to: {output_srt_filename}", flush=True)
+
 def main():
     parser = argparse.ArgumentParser(description="Whisper Parallel Batch Client")
     parser.add_argument("input", help="Path to a single file OR an entire directory")
     parser.add_argument("--server", default="http://172.20.0.6:8000/transcribe/", help="Server URL")
     parser.add_argument("--diarize", action="store_true", help="Enable diarization")
+    parser.add_argument(
+        "--dir-output-mode",
+        choices=["combined", "separate"],
+        default="combined",
+        help="Directory input output mode: combined transcript files or one SRT per input file",
+    )
     args = parser.parse_args()
 
     input_path = os.path.abspath(args.input)
@@ -192,51 +229,42 @@ def main():
         if not target_files:
             print("No valid media files found in directory.", flush=True)
             return
-            
-        results = [None] * len(target_files)
-        
+
+        results = [None] * len(target_files) if args.dir_output_mode == "combined" else None
+
         for idx, file_path in enumerate(target_files):
             try:
                 res = process_file(file_path, args.server, False)
                 if isinstance(res, dict):
-                    results[idx] = res
                     print(f"[*] Finished streaming '{os.path.basename(file_path)}'", flush=True)
+                    if args.dir_output_mode == "separate":
+                        save_separate_srt_output(file_path, res["text"])
+                    else:
+                        results[idx] = res
                 else:
                     print(f"[!] Failed '{os.path.basename(file_path)}': {res}", flush=True)
             except Exception as e:
                 print(f"[!] Server exception for '{os.path.basename(file_path)}': {e}", flush=True)
-                    
-        print("\nCombining and sorting results...", flush=True)
-        combined_segments = collect_segments(results)
-        final_transcript = combine_transcripts(results)
-        final_srt = build_srt(combined_segments, include_filename=True)
-        
-        # Save to the input directory
-        combined_output_file = os.path.join(input_path, "combined_transcript.txt")
-        combined_srt_file = os.path.join(input_path, "combined_transcript.srt")
-        with open(combined_output_file, "w", encoding="utf-8") as f:
-            f.write(final_transcript)
-        with open(combined_srt_file, "w", encoding="utf-8") as f:
-            f.write(final_srt)
-        print(f"Done! Combined transcript saved to: {combined_output_file}", flush=True)
-        print(f"Done! Combined SRT saved to: {combined_srt_file}", flush=True)
+
+        if args.dir_output_mode == "combined":
+            print("\nCombining and sorting results...", flush=True)
+            combined_segments = collect_segments(results)
+            final_transcript = combine_transcripts(results)
+            final_srt = build_srt(combined_segments, include_filename=True)
+            
+            # Save to the input directory
+            combined_output_file = os.path.join(input_path, "combined_transcript.txt")
+            combined_srt_file = os.path.join(input_path, "combined_transcript.srt")
+            save_text_file(combined_output_file, final_transcript)
+            save_text_file(combined_srt_file, final_srt)
+            print(f"Done! Combined transcript saved to: {combined_output_file}", flush=True)
+            print(f"Done! Combined SRT saved to: {combined_srt_file}", flush=True)
         
     else:
         # Handle single file processing
         res = process_file(input_path, args.server, args.diarize)
         if isinstance(res, dict):
-            # Save to the folder containing the input file
-            output_dir = os.path.dirname(input_path)
-            output_filename = os.path.join(output_dir, f"transcript_{os.path.basename(input_path)}.txt")
-            output_srt_filename = os.path.join(output_dir, f"transcript_{os.path.basename(input_path)}.srt")
-            srt_text = build_srt(parse_transcript_segments(res['text']))
-            
-            with open(output_filename, "w", encoding="utf-8") as f:
-                f.write(res['text'])
-            with open(output_srt_filename, "w", encoding="utf-8") as f:
-                f.write(srt_text)
-            print(f"\nSuccess! Transcript saved to: {output_filename}", flush=True)
-            print(f"Success! SRT saved to: {output_srt_filename}", flush=True)
+            save_single_file_outputs(input_path, res["text"])
         else:
             print(res, flush=True)
 

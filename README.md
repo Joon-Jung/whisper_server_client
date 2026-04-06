@@ -19,6 +19,7 @@ Simple client/server transcription setup built around `faster-whisper`.
 - Generates subtitle output in SRT format
 - Optional speaker diarization for single-file runs
 - Combined transcript and combined SRT output for directory runs
+- Optional per-file SRT output for directory runs
 
 ## Repository Layout
 
@@ -125,6 +126,12 @@ Directory:
 uv run python client.py /path/to/folder
 ```
 
+Directory with one SRT per source file:
+
+```bash
+uv run python client.py /path/to/folder --dir-output-mode separate
+```
+
 Custom server URL:
 
 ```bash
@@ -148,9 +155,12 @@ uv run python client.py /path/to/file.mp3 --server http://172.20.0.6:8000/transc
 - processes files one by one
 - forces `diarize=False` when sending to the server
 - prints streamed transcript lines for each file
-- saves:
+- default mode is `combined`
+- `combined` saves:
   - `combined_transcript.txt`
   - `combined_transcript.srt`
+- `separate` saves:
+  - `<original base filename>.srt` for each input file
 
 The combined outputs are sorted by segment start time. The combined SRT includes the source filename in each subtitle line.
 
