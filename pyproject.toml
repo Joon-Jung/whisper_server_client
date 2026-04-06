@@ -1,0 +1,12 @@
+[project]
+name = "whisper-server-client"
+version = "0.1.0"
+description = "uv-managed dependencies for the Whisper batch client"
+requires-python = ">=3.9"
+dependencies = [
+    "requests>=2.31.0",
+    "pyyaml>=6.0.0",
+]
+
+[tool.uv]
+package = false

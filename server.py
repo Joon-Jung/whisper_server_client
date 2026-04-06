@@ -1,5 +1,9 @@
 import os
 import sys
+import re
+import time
+import threading
+import warnings
 
 # Dynamically configure LD_LIBRARY_PATH for CUDA 12+ and cuDNN 9 utilizing NVIDIA pip packages.
 try:
@@ -37,6 +41,29 @@ from fastapi.responses import StreamingResponse
 from faster_whisper import WhisperModel
 import uvicorn
 import torch
+
+# Suppress noisy dependency deprecation warnings from pyannote/speechbrain startup.
+warnings.filterwarnings(
+    "ignore",
+    message=r".*speechbrain\.pretrained.*deprecated.*",
+    category=UserWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=r".*torchaudio\._backend\.set_audio_backend has been deprecated.*",
+    category=UserWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=r".*torchaudio\._backend\.get_audio_backend has been deprecated.*",
+    category=UserWarning,
+)
+warnings.filterwarnings(
+    "ignore",
+    message=r".*torchaudio\.backend\.common\.AudioMetaData.*moved to `torchaudio\.AudioMetaData`.*",
+    category=UserWarning,
+)
+
 try:
     # Handle PyTorch 2.6+ strict serialization for Pyannote models
     from pyannote.audio.core.task import Specifications, Problem, Resolution
@@ -57,6 +84,31 @@ app = FastAPI()
 
 # --- Configuration ---
 model_size = "large-v3"
+TRANSCRIBE_OPTIONS = {
+    "beam_size": 5,
+    "condition_on_previous_text": False,
+    "vad_filter": True,
+    "vad_parameters": {
+        "min_silence_duration_ms": 500,
+        "speech_pad_ms": 200,
+    },
+    "no_speech_threshold": 0.6,
+    "compression_ratio_threshold": 2.0,
+    "log_prob_threshold": -1.0,
+    "repetition_penalty": 1.1,
+    "no_repeat_ngram_size": 3,
+}
+NO_SPEECH_ERROR_MARKERS = (
+    "empty sequence",
+    "need at least one array to stack",
+    "zero-size array",
+    "no active speech",
+    "no speech",
+)
+SHORT_REPEAT_MAX_DURATION_SECONDS = 1.5
+SHORT_REPEAT_MAX_WORDS = 3
+SHORT_REPEAT_MAX_GAP_SECONDS = 0.75
+SHORT_REPEAT_CHAIN_TO_SKIP = 3
 num_gpus = torch.cuda.device_count()
 if num_gpus == 0:
     print("Warning: No CUDA devices found. Falling back to CPU for processing.")
@@ -138,6 +190,45 @@ def get_speaker(start, end, diarization_result):
             assigned_speaker = speaker
     return assigned_speaker
 
+def normalize_segment_text(text):
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+def is_repeated_short_hallucination(segment, repeat_state):
+    normalized_text = normalize_segment_text(segment.text)
+    if not normalized_text:
+        return True
+
+    duration = max(0.0, segment.end - segment.start)
+    word_count = len(normalized_text.split())
+    gap_from_previous = (
+        segment.start - repeat_state["last_end"]
+        if repeat_state["last_end"] is not None
+        else None
+    )
+
+    is_short_repeat_candidate = (
+        duration <= SHORT_REPEAT_MAX_DURATION_SECONDS
+        and word_count <= SHORT_REPEAT_MAX_WORDS
+    )
+
+    if (
+        is_short_repeat_candidate
+        and normalized_text == repeat_state["text"]
+        and gap_from_previous is not None
+        and gap_from_previous <= SHORT_REPEAT_MAX_GAP_SECONDS
+    ):
+        repeat_state["count"] += 1
+    else:
+        repeat_state["text"] = normalized_text
+        repeat_state["count"] = 1
+
+    repeat_state["last_end"] = segment.end
+
+    return (
+        is_short_repeat_candidate
+        and repeat_state["count"] >= SHORT_REPEAT_CHAIN_TO_SKIP
+    )
+
 async def stream_audio_async(worker_id, file_path, diarize):
     try:
         w_model = whisper_models[worker_id]
@@ -157,47 +248,97 @@ async def stream_audio_async(worker_id, file_path, diarize):
                 diarization_result = await asyncio.to_thread(run_dia)
             else:
                 diarization_result = await asyncio.to_thread(pipeline, file_path)
-        
-        def start_transcribe():
-            segments, info = w_model.transcribe(file_path, beam_size=5)
-            # Consuming segments into a list within the same thread to avoid CUDA context issues across threads
-            return list(segments)
-            
-        # Add retry loop to handle intermittent CUDA "invalid argument" context issues
-        final_segments = None
-        for i in range(3):
+
+        loop = asyncio.get_running_loop()
+        line_queue = asyncio.Queue()
+        stop_event = threading.Event()
+
+        def enqueue_message(kind, payload=None):
+            loop.call_soon_threadsafe(line_queue.put_nowait, (kind, payload))
+
+        def produce_segments():
+            repeat_state = {"text": None, "count": 0, "last_end": None}
+            skipped_repetitions = 0
+
             try:
-                if device == "cuda":
-                    torch.cuda.empty_cache()
-                final_segments = await asyncio.to_thread(start_transcribe)
-                break
+                for i in range(3):
+                    try:
+                        if device == "cuda":
+                            torch.cuda.empty_cache()
+
+                        segments, info = w_model.transcribe(file_path, **TRANSCRIBE_OPTIONS)
+
+                        for segment in segments:
+                            if stop_event.is_set():
+                                enqueue_message("done")
+                                return
+
+                            if is_repeated_short_hallucination(segment, repeat_state):
+                                skipped_repetitions += 1
+                                continue
+
+                            if diarization_result:
+                                speaker = get_speaker(segment.start, segment.end, diarization_result)
+                                line = f"[{segment.start:.2f}s -> {segment.end:.2f}s] [{speaker}] {segment.text}\n"
+                            else:
+                                line = f"[{segment.start:.2f}s -> {segment.end:.2f}s] {segment.text}\n"
+
+                            enqueue_message("line", line)
+
+                        if skipped_repetitions:
+                            print(f"[Worker {worker_id}] Suppressed {skipped_repetitions} repeated short segments.")
+                        enqueue_message("done")
+                        return
+
+                    except Exception as e:
+                        error_message = str(e).lower()
+                        if any(marker in error_message for marker in NO_SPEECH_ERROR_MARKERS):
+                            print(f"[Worker {worker_id}] No speech detected after VAD for '{os.path.basename(file_path)}'.")
+                            enqueue_message("done")
+                            return
+
+                        if "CUDA" in str(e) and i < 2:
+                            print(f"[Worker {worker_id}] CUDA error during transcription (attempt {i+1}): {e}. Retrying...")
+                            if device == "cuda":
+                                torch.cuda.synchronize(torch.device(f"cuda:{worker_id}"))
+                                torch.cuda.empty_cache()
+                            time.sleep(0.5)
+                            continue
+
+                        enqueue_message("error", e)
+                        enqueue_message("done")
+                        return
+
+                enqueue_message("error", RuntimeError("Transcription failed after multiple attempts."))
+                enqueue_message("done")
             except Exception as e:
-                # If CUDA context is bad, attempt synchronization and retry
-                if "CUDA" in str(e) and i < 2:
-                    print(f"[Worker {worker_id}] CUDA error during transcription (attempt {i+1}): {e}. Retrying...")
-                    if device == "cuda":
-                        torch.cuda.synchronize(torch.device(f"cuda:{worker_id}"))
-                        torch.cuda.empty_cache()
-                    await asyncio.sleep(0.5)
-                else:
-                    raise e
-        
-        if final_segments is None:
-            raise RuntimeError("Transcription failed after multiple attempts.")
-        
-        for segment in final_segments:
-            if diarization_result:
-                speaker = get_speaker(segment.start, segment.end, diarization_result)
-                line = f"[{segment.start:.2f}s -> {segment.end:.2f}s] [{speaker}] {segment.text}\n"
-            else:
-                line = f"[{segment.start:.2f}s -> {segment.end:.2f}s] {segment.text}\n"
-            
-            # Stream it back to the client immediately
-            yield line
-                
+                enqueue_message("error", e)
+                enqueue_message("done")
+
+        producer_task = asyncio.create_task(asyncio.to_thread(produce_segments))
+
+        while True:
+            kind, payload = await line_queue.get()
+            if kind == "line":
+                yield payload
+            elif kind == "error":
+                raise payload
+            elif kind == "done":
+                break
+
+        await producer_task
         print(f"[Worker {worker_id}] Finished streaming audio.")
 
     finally:
+        stop_event = locals().get("stop_event")
+        producer_task = locals().get("producer_task")
+        if stop_event is not None:
+            stop_event.set()
+        if producer_task is not None:
+            try:
+                await producer_task
+            except Exception:
+                pass
         # Ensures safe thread pooling cleanup and file deletion even if client drops connection
         await device_queue.put(worker_id)
         if os.path.exists(file_path):
